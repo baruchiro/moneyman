@@ -6,7 +6,9 @@ import {
 import { mock, mockClear } from "jest-mock-extended";
 import { config, transactionRow } from "../../utils/tests.js";
 import type { MoneymanConfig } from "../../config.js";
-import { LoggingOptionsSchema } from "../../config.schema.js";
+import { getSkippedCount } from "../saveStats.js";
+
+jest.mock("../../config.js", () => ({ systemName: "moneyman" }));
 
 // Create mocks at top level
 const mockSheet = mock<GoogleSpreadsheetWorksheet>({
@@ -22,33 +24,25 @@ jest.mock("google-spreadsheet", () => ({
 }));
 jest.mock("google-auth-library");
 
-// Mock logger
-jest.mock("../../utils/logger.js", () => ({
-  createLogger: () => jest.fn(),
-}));
-
 // Mock other dependencies
 jest.mock("../notifier.js", () => ({
   sendError: jest.fn(),
 }));
 
-jest.mock("../saveStats.js", () => ({
-  createSaveStats: jest.fn().mockReturnValue({
-    existing: 0,
-    added: 0,
-    highlightedTransactions: { Added: [] },
-  }),
-}));
-
 jest.mock("../transactionTableRow.js", () => ({
-  tableRow: jest.fn().mockReturnValue({}),
+  tableRow: jest.fn(
+    jest.requireActual<typeof import("../transactionTableRow.js")>(
+      "../transactionTableRow.js",
+    ).tableRow,
+  ),
 }));
 
 describe("GoogleSheetsStorage", () => {
   let storage: GoogleSheetsStorage;
+  let mockConfig: MoneymanConfig;
 
   beforeEach(() => {
-    const mockConfig: MoneymanConfig = config();
+    mockConfig = config();
     mockConfig.storage.googleSheets = {
       serviceAccountPrivateKey: "test-key",
       serviceAccountEmail: "test@example.com",
@@ -65,6 +59,64 @@ describe("GoogleSheetsStorage", () => {
     mockDoc.loadInfo.mockResolvedValue(undefined);
   });
 
+  it.each(["moneyman", ""] as const)(
+    "keeps %s hash semantics without counting existing transactions twice",
+    async (hashType) => {
+      mockConfig.options.scraping.transactionHashType = hashType;
+      const txns = [
+        transactionRow({ hash: "old", uniqueId: "old-id" }),
+        transactionRow({ hash: "new-hash", uniqueId: "new-id" }),
+        transactionRow({ hash: "both-hash", uniqueId: "both-id" }),
+        transactionRow({ hash: "fresh", uniqueId: "fresh-id" }),
+      ];
+      mockSheet.getCellsInRange.mockResolvedValue([
+        ["old", "new-id", "both-hash", "both-id"],
+      ]);
+
+      const stats = await storage.saveTransactions(txns, async () => {});
+      const added = hashType === "moneyman" ? 1 : 2;
+      expect(stats).toMatchObject({
+        total: 4,
+        added,
+        existing: 4 - added,
+        pending: 0,
+        otherSkipped: 0,
+      });
+      expect(stats.added + getSkippedCount(stats)).toBe(stats.total);
+      expect(mockSheet.addRows.mock.calls[0][0]).toHaveLength(added);
+      expect(stats.highlightedTransactions?.Added).toEqual(
+        hashType === "moneyman" ? [txns[3]] : [txns[1], txns[3]],
+      );
+    },
+  );
+
+  it("preserves the scrape date across delayed and repeated exports", async () => {
+    jest.useFakeTimers();
+    try {
+      const scrapedAt = new Date(2026, 0, 30, 23, 59).toISOString();
+      jest.setSystemTime(new Date(2026, 0, 31, 0, 1));
+      mockDoc.loadInfo.mockImplementationOnce(async () => {
+        jest.setSystemTime(new Date(2026, 1, 1, 0, 1));
+      });
+      const txns = [
+        transactionRow({ scrapedAt }),
+        transactionRow({ hash: "hash-2", uniqueId: "unique-2", scrapedAt }),
+      ];
+
+      await storage.saveTransactions(txns, async () => {});
+      expect(mockSheet.addRows.mock.calls[0][0]).toEqual(
+        txns.map(() => expect.objectContaining({ "scraped at": "2026-01-30" })),
+      );
+
+      await storage.saveTransactions(txns, async () => {});
+      expect(mockSheet.addRows.mock.calls[1][0]).toEqual(
+        txns.map(() => expect.objectContaining({ "scraped at": "2026-01-30" })),
+      );
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   afterEach(() => {
     jest.clearAllMocks();
     mockClear(mockDoc);
@@ -77,8 +129,11 @@ describe("GoogleSheetsStorage", () => {
         "Google API error - [503] The service is currently unavailable";
       mockDoc.loadInfo.mockRejectedValue(new Error(errorMessage));
 
-      await expect((storage as any).getDoc()).rejects.toThrow(errorMessage);
+      await expect(
+        storage.saveTransactions([transactionRow({})], async () => {}),
+      ).rejects.toThrow(errorMessage);
       expect(mockDoc.loadInfo).toHaveBeenCalledTimes(1);
+      expect(mockSheet.addRows).not.toHaveBeenCalled();
     });
 
     it("should throw error when sheet.addRows fails", async () => {
@@ -145,51 +200,11 @@ describe("GoogleSheetsStorage", () => {
 
       expect(mockSheet.getCellsInRange).toHaveBeenCalledTimes(1);
     });
-
-    it("should handle any error type without retrying", async () => {
-      const errorTypes = [
-        "Network error",
-        "Authentication failed",
-        "Invalid request",
-        "503 Service Unavailable",
-      ];
-
-      for (const errorMessage of errorTypes) {
-        mockDoc.loadInfo.mockRejectedValue(new Error(errorMessage));
-
-        await expect((storage as any).getDoc()).rejects.toThrow(errorMessage);
-        expect(mockDoc.loadInfo).toHaveBeenCalledTimes(1);
-
-        mockDoc.loadInfo.mockClear();
-      }
-    });
   });
 
   describe("canSave", () => {
     it("should return false when GOOGLE_SHEET_ID is missing", () => {
-      const configWithoutGoogleSheets: MoneymanConfig = {
-        accounts: [],
-        storage: {},
-        options: {
-          scraping: {
-            daysBack: 10,
-            futureMonths: 1,
-            transactionHashType: "",
-            additionalTransactionInfo: false,
-            includeRawTransaction: false,
-            hiddenDeprecations: [],
-            maxParallelScrapers: 1,
-            domainTracking: false,
-          },
-          security: {
-            blockByDefault: false,
-          },
-          notifications: {},
-          logging: LoggingOptionsSchema.parse({}),
-        },
-      };
-
-      const newStorage = new GoogleSheetsStorage(configWithoutGoogleSheets);
+      const newStorage = new GoogleSheetsStorage(config());
       expect(newStorage.canSave()).toBe(false);
     });
   });

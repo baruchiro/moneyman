@@ -1,5 +1,5 @@
 import * as actualApi from "@actual-app/api";
-import { hash } from "hash-it";
+import { stableHash } from "./utils.js";
 import { TransactionStatuses } from "israeli-bank-scrapers/lib/transactions.js";
 import assert from "node:assert";
 import fs from "node:fs/promises";
@@ -30,7 +30,7 @@ export class ActualBudgetStorage implements TransactionStorage {
     txns: Array<TransactionRow>,
     onProgress: (status: string) => Promise<void>,
   ): Promise<SaveStats> {
-    await Promise.all([onProgress("Initializing"), this.init()]);
+    await onProgress("Initializing");
 
     const stats = createSaveStats(
       "ActualBudgetStorage",
@@ -38,18 +38,15 @@ export class ActualBudgetStorage implements TransactionStorage {
       txns,
     );
 
+    let saveFailed = false;
     try {
+      await this.init();
       const transactionsByActualAccountId = new Map<
         string,
         ImportTransactionEntity[]
       >();
 
       for (let tx of txns) {
-        const isPending = tx.status === TransactionStatuses.Pending;
-        if (isPending) {
-          continue;
-        }
-
         const actualAccountId = this.bankToActualAccountMap.get(tx.account);
         if (!actualAccountId) {
           stats.otherSkipped++;
@@ -74,8 +71,14 @@ export class ActualBudgetStorage implements TransactionStorage {
           onProgress,
         );
       }
+    } catch (error) {
+      saveFailed = true;
+      throw error;
     } finally {
-      await actualApi.shutdown();
+      await actualApi.shutdown().catch((error) => {
+        if (!saveFailed) throw error;
+        logger("Failed to shut down Actual Budget", error);
+      });
     }
     return stats;
   }
@@ -200,6 +203,10 @@ export class ActualBudgetStorage implements TransactionStorage {
     tx: TransactionRow,
     actualAccountId: string,
   ): ImportTransactionEntity {
+    assert(
+      tx.chargedAmount !== null,
+      "Cannot export a null charged amount to Actual Budget",
+    );
     const amount = actualApi.utils.amountToInteger(tx.chargedAmount);
 
     return {
@@ -208,11 +215,11 @@ export class ActualBudgetStorage implements TransactionStorage {
       amount,
       payee_name: tx.description,
       cleared: tx.status === TransactionStatuses.Completed,
-      imported_id: hash(
+      imported_id: stableHash(
         this.config.options.scraping.transactionHashType === "moneyman"
           ? tx.uniqueId
           : tx.hash,
-      ).toString(),
+      ),
       notes: tx.memo,
     };
   }
